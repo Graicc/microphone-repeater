@@ -80,6 +80,8 @@
     }
     #startBtn:disabled { opacity: 0.45; }
     #startBtn:active:not(:disabled) { opacity: 0.75; }
+    body.flash { background: #1e1e1e; }
+    body { transition: background 0.12s; }
   </style>
 </head>
 <body>
@@ -143,12 +145,17 @@
   }
 
   // ── state transitions ────────────────────────────────────────────────────
+  function flash() {
+    document.body.classList.add('flash');
+    setTimeout(() => document.body.classList.remove('flash'), 120);
+  }
+
   function toIdle() {
     state = 'idle';
     dot.className = '';
     statusText.textContent = 'READY';
     statusText.className = '';
-    hint.textContent = 'Press ▶ on headphones to record';
+    hint.textContent = 'Tap screen or press ▶ on headphones to record';
     setPS(false);
   }
 
@@ -157,7 +164,7 @@
     dot.className = 'recording';
     statusText.textContent = 'RECORDING';
     statusText.className = 'recording';
-    hint.textContent = 'Press ⏸ on headphones to stop & play';
+    hint.textContent = 'Tap screen or press ⏸ on headphones to stop & play';
     setPS(true);
   }
 
@@ -244,6 +251,23 @@
       navigator.mediaSession.setActionHandler('play',  startRecording);
       navigator.mediaSession.setActionHandler('pause', stopAndPlay);
     }
+
+    // Tap-anywhere handler (touchstart for iOS immediacy, click for desktop)
+    let lastTouch = 0;
+    document.addEventListener('touchstart', e => {
+      if (e.target === startBtn) return;
+      lastTouch = Date.now();
+      flash();
+      if (state === 'idle') startRecording();
+      else if (state === 'recording') stopAndPlay();
+    }, { passive: true });
+    document.addEventListener('click', e => {
+      if (e.target === startBtn) return;
+      if (Date.now() - lastTouch < 500) return; // skip synthetic click after touch
+      flash();
+      if (state === 'idle') startRecording();
+      else if (state === 'recording') stopAndPlay();
+    });
 
     startBtn.style.display = 'none';
     toIdle();
