@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="theme-color" content="#0d0d0d">
+  <link rel="manifest" href="manifest.json">
+  <title>Mic Repeater</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%;
+      background: #0d0d0d;
+      color: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      overflow: hidden;
+      -webkit-tap-highlight-color: transparent;
+      touch-action: manipulation;
+    }
+    #app {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 2.5rem;
+      padding: 2rem;
+    }
+    #icon { font-size: 4.5rem; line-height: 1; }
+    #statusRow {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      min-height: 2.8rem;
+    }
+    #dot {
+      width: 16px; height: 16px;
+      border-radius: 50%;
+      background: #333;
+      flex-shrink: 0;
+      transition: background 0.2s;
+    }
+    #dot.recording {
+      background: #ff453a;
+      animation: pulse 0.8s ease-in-out infinite;
+    }
+    #dot.playing { background: #30d158; }
+    @keyframes pulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.35; transform: scale(0.8); }
+    }
+    #statusText {
+      font-size: clamp(1.5rem, 6vw, 2rem);
+      font-weight: 700;
+      letter-spacing: 0.06em;
+    }
+    #statusText.recording { color: #ff453a; }
+    #statusText.playing  { color: #30d158; }
+    #hint {
+      font-size: clamp(0.9rem, 3.5vw, 1.1rem);
+      color: #666;
+      text-align: center;
+      max-width: 280px;
+      line-height: 1.7;
+      min-height: 3.4rem;
+    }
+    #startBtn {
+      padding: 1rem 3rem;
+      font-size: 1.15rem;
+      font-weight: 700;
+      border: none;
+      border-radius: 999px;
+      background: #fff;
+      color: #0d0d0d;
+      cursor: pointer;
+      transition: opacity 0.15s;
+      min-width: 160px;
+    }
+    #startBtn:disabled { opacity: 0.45; }
+    #startBtn:active:not(:disabled) { opacity: 0.75; }
+  </style>
+</head>
+<body>
+<div id="app">
+  <div id="icon">🎙</div>
+  <div id="statusRow">
+    <div id="dot"></div>
+    <span id="statusText">Tap to start</span>
+  </div>
+  <button id="startBtn">Start</button>
+  <p id="hint">Activates microphone and headphone controls</p>
+</div>
+<script>
+  'use strict';
+
+  const dot        = document.getElementById('dot');
+  const statusText = document.getElementById('statusText');
+  const startBtn   = document.getElementById('startBtn');
+  const hint       = document.getElementById('hint');
+
+  let state = 'setup'; // setup | idle | recording | playing
+  let audioCtx, silentAudio, playbackAudio;
+  let micStream, mediaRecorder, chunks = [];
+  let silentWavUrl;
+
+  // ── silent WAV generator ──────────────────────────────────────────────────
+  function makeSilentWav() {
+    const sr = 8000, n = 8000; // 1 s mono 8-bit silence
+    const buf = new ArrayBuffer(44 + n);
+    const v   = new DataView(buf);
+    const s   = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    s(0, 'RIFF'); v.setUint32(4, 36 + n, true); s(8, 'WAVE');
+    s(12, 'fmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, sr, true); v.setUint32(28, sr, true);
+    v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    s(36, 'data'); v.setUint32(40, n, true);
+    new Uint8Array(buf, 44).fill(0x80); // 0x80 = unsigned PCM silence
+    return URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  }
+
+  // ── chirp via AudioContext ───────────────────────────────────────────────
+  function playChirp(freq, dur) {
+    const osc  = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.frequency.value = freq;
+    osc.type = 'sine';
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    gain.gain.setValueAtTime(0.35, audioCtx.currentTime);
+    gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    osc.start(audioCtx.currentTime);
+    osc.stop(audioCtx.currentTime + dur);
+    return new Promise(r => setTimeout(r, dur * 1000 + 50));
+  }
+
+  // ── media session helper ─────────────────────────────────────────────────
+  function setPS(playing) {
+    if ('mediaSession' in navigator)
+      navigator.mediaSession.playbackState = playing ? 'playing' : 'paused';
+  }
+
+  // ── state transitions ────────────────────────────────────────────────────
+  function toIdle() {
+    state = 'idle';
+    dot.className = '';
+    statusText.textContent = 'READY';
+    statusText.className = '';
+    hint.textContent = 'Press ▶ on headphones to record';
+    setPS(false);
+  }
+
+  function toRecording() {
+    state = 'recording';
+    dot.className = 'recording';
+    statusText.textContent = 'RECORDING';
+    statusText.className = 'recording';
+    hint.textContent = 'Press ⏸ on headphones to stop & play';
+    setPS(true);
+  }
+
+  function toPlaying() {
+    state = 'playing';
+    dot.className = 'playing';
+    statusText.textContent = 'PLAYING';
+    statusText.className = 'playing';
+    hint.textContent = '';
+    setPS(true);
+  }
+
+  // ── actions ───────────────────────────────────────────────────────────────
+  async function startRecording() {
+    if (state !== 'idle') return;
+    toRecording();
+    await playChirp(880, 0.15); // high = start
+
+    chunks = [];
+    const mime = MediaRecorder.isTypeSupported('audio/mp4') ? 'audio/mp4' : '';
+    mediaRecorder = new MediaRecorder(micStream, mime ? { mimeType: mime } : {});
+    mediaRecorder.ondataavailable = e => { if (e.data.size > 0) chunks.push(e.data); };
+    mediaRecorder.start();
+  }
+
+  async function stopAndPlay() {
+    if (state !== 'recording') return;
+    if (!mediaRecorder || mediaRecorder.state === 'inactive') return;
+
+    await new Promise(r => { mediaRecorder.onstop = r; mediaRecorder.stop(); });
+    await playChirp(550, 0.12); // low = stop
+
+    if (chunks.length === 0) { toIdle(); return; }
+
+    const mimeType = chunks[0]?.type || 'audio/mp4';
+    const blob = new Blob(chunks, { type: mimeType });
+
+    if (playbackAudio._prevUrl) URL.revokeObjectURL(playbackAudio._prevUrl);
+    const url = URL.createObjectURL(blob);
+    playbackAudio._prevUrl = url;
+    playbackAudio.src = url;
+    toPlaying();
+    playbackAudio.play().catch(() => toIdle());
+  }
+
+  // ── setup button ─────────────────────────────────────────────────────────
+  startBtn.addEventListener('click', async () => {
+    startBtn.disabled = true;
+    startBtn.textContent = '…';
+
+    // Unlock AudioContext in user gesture
+    audioCtx = new AudioContext();
+    await audioCtx.resume();
+
+    // Silent looping audio keeps the media session alive on iOS
+    silentWavUrl = makeSilentWav();
+    silentAudio = new Audio(silentWavUrl);
+    silentAudio.loop = true;
+    try { await silentAudio.play(); } catch { /* older Safari may block */ }
+
+    // iOS may auto-set playbackState='playing' when silentAudio plays.
+    // Reassert 'paused' immediately and periodically while idle.
+    setPS(false);
+    setInterval(() => { if (state === 'idle') setPS(false); }, 800);
+
+    // Microphone permission
+    try {
+      micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    } catch {
+      hint.textContent = 'Microphone access denied — please allow and refresh.';
+      startBtn.textContent = 'Start';
+      startBtn.disabled = false;
+      return;
+    }
+
+    // Playback audio element
+    playbackAudio = new Audio();
+    playbackAudio.onended = () => toIdle();
+    playbackAudio.onplay  = () => { if (state === 'playing') setPS(true); };
+
+    // Register media session
+    if ('mediaSession' in navigator) {
+      navigator.mediaSession.metadata = new MediaMetadata({ title: 'Mic Repeater' });
+      navigator.mediaSession.setActionHandler('play',  startRecording);
+      navigator.mediaSession.setActionHandler('pause', stopAndPlay);
+    }
+
+    startBtn.style.display = 'none';
+    toIdle();
+  });
+
+  // Service worker registration
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+  }
+</script>
+</body>
+</html>
